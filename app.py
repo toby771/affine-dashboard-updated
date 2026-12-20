@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -37,6 +39,11 @@ ROUND_BATCH_SYSTEM_PROMPT = (
     "Solve the math problem. Reason step by step in plain text, then end your response with the final answer in `\\boxed{}`. "
     "Emit exactly one `\\boxed{}` block and nothing after it."
 )
+PUBLIC_EVALS_URL = "https://affine.io/public/evals.json"
+PUBLIC_ROLLOUTS_INDEX_URL = "https://affine.io/public/evals/rollouts/index.json"
+LIVE_EVALS_CACHE_SECONDS = 120
+MAX_ROLLOUT_FILE_BYTES = 128 * 1024 * 1024
+MAX_ROLLOUT_LINE_BYTES = 8 * 1024 * 1024
 TMC_REQUEST_INTERVAL = 0.3
 USER_AGENT = "AffineDashboard/0.1 (read-only)"
 MINING_URL = "https://affine.io/mining.json"
@@ -74,6 +81,10 @@ _round_eval_lock = threading.Lock()
 _round_eval_state: dict[str, object] = {"at": 0.0, "data": None}
 _round_batch_lock = threading.Lock()
 _round_batch_cache: dict[str, tuple[float, dict[str, object]]] = {}
+_live_evals_lock = threading.Lock()
+_live_evals_state: dict[str, object] = {"at": 0.0, "data": None}
+_rollout_file_lock = threading.Lock()
+_rollout_file_cache: dict[str, object] = {"key": None, "data": None}
 
 
 def fetch_json(url: str, headers: dict[str, str] | None = None) -> object:
@@ -83,6 +94,165 @@ def fetch_json(url: str, headers: dict[str, str] | None = None) -> object:
     request = urllib.request.Request(url, headers=request_headers)
     with urllib.request.urlopen(request, timeout=15) as response:
         return json.load(response)
+
+
+def fetch_bytes(url: str, max_bytes: int) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/gzip, application/octet-stream",
+            "Cache-Control": "no-cache",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(request, timeout=90) as response:
+        final_url = urllib.parse.urlsplit(response.geturl())
+        if (
+            final_url.scheme != "https"
+            or final_url.netloc.lower() != "affine.io"
+            or not final_url.path.startswith("/public/evals/rollouts/")
+        ):
+            raise ValueError("Public rollout download redirected outside AFFiNE.")
+        content = response.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise ValueError(f"Public rollout file exceeds the {max_bytes}-byte limit.")
+    return content
+
+
+def get_live_evals(force: bool = False) -> dict[str, object]:
+    with _live_evals_lock:
+        cached = _live_evals_state["data"]
+        if (
+            not force
+            and isinstance(cached, dict)
+            and time.time() - float(_live_evals_state["at"]) < LIVE_EVALS_CACHE_SECONDS
+        ):
+            return cached
+
+        payload = fetch_json(PUBLIC_EVALS_URL, {"Cache-Control": "no-cache"})
+        if not isinstance(payload, dict) or not isinstance(payload.get("evals"), list):
+            raise ValueError("AFFiNE public evals feed has an invalid schema.")
+        for field in ("in_flight", "waiting"):
+            if not isinstance(payload.get(field), list):
+                raise ValueError(f"AFFiNE public evals feed has no {field} list.")
+
+        rollouts_index: dict[str, object] | None = None
+        rollouts_error: str | None = None
+        index_url = payload.get("rollouts_index")
+        if index_url is not None and index_url != PUBLIC_ROLLOUTS_INDEX_URL:
+            rollouts_error = "AFFiNE published an unexpected rollout index URL."
+        else:
+            try:
+                index = fetch_json(
+                    PUBLIC_ROLLOUTS_INDEX_URL, {"Cache-Control": "no-cache"}
+                )
+                if (
+                    not isinstance(index, dict)
+                    or not isinstance(index.get("seats"), list)
+                    or not isinstance(index.get("kings"), list)
+                ):
+                    raise ValueError("AFFiNE rollout index has an invalid schema.")
+                rollouts_index = index
+            except Exception as error:
+                rollouts_error = f"{type(error).__name__}: {error}"
+
+        result = {
+            **payload,
+            "rollouts_index_data": rollouts_index,
+            "rollouts_error": rollouts_error,
+            "observed_at": time.time(),
+        }
+        _live_evals_state["at"] = time.time()
+        _live_evals_state["data"] = result
+        return result
+
+
+def _rollout_index_entry(
+    index: Mapping[str, object], kind: str, file_id: str
+) -> Mapping[str, object]:
+    collection_name = "seats" if kind == "candidate" else "kings" if kind == "king" else None
+    if collection_name is None:
+        raise ValueError("Rollout kind must be candidate or king.")
+    rows = index.get(collection_name)
+    if not isinstance(rows, list):
+        raise ValueError("AFFiNE rollout index has an invalid file list.")
+    id_field = "seat" if kind == "candidate" else "bank"
+    entry = next(
+        (row for row in rows if isinstance(row, dict) and row.get(id_field) == file_id),
+        None,
+    )
+    if not isinstance(entry, dict):
+        raise KeyError("Rollout file is not listed in the public index.")
+    return entry
+
+
+def _rollout_page(
+    index_entry: Mapping[str, object], file_id: str, offset: int, limit: int
+) -> dict[str, object]:
+    total = index_entry.get("rows")
+    byte_count = index_entry.get("bytes")
+    digest = index_entry.get("sha256")
+    url = index_entry.get("url")
+    if (
+        type(total) is not int
+        or total < 0
+        or type(byte_count) is not int
+        or byte_count < 0
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)
+        or not isinstance(url, str)
+        or not url.startswith("https://affine.io/public/evals/rollouts/")
+    ):
+        raise ValueError("AFFiNE rollout index contains invalid file metadata.")
+    if byte_count > MAX_ROLLOUT_FILE_BYTES:
+        raise ValueError(
+            "Rollout file is too large to preview here; use its public download link."
+        )
+    if offset < 0 or offset > total:
+        raise ValueError("Rollout offset is outside the indexed row range.")
+    if not 1 <= limit <= 50:
+        raise ValueError("Rollout page size must be between 1 and 50.")
+
+    cache_key = f"{url}:{digest}"
+    with _rollout_file_lock:
+        compressed = (
+            _rollout_file_cache.get("data")
+            if _rollout_file_cache.get("key") == cache_key
+            else None
+        )
+        if not isinstance(compressed, bytes):
+            compressed = fetch_bytes(url, MAX_ROLLOUT_FILE_BYTES)
+            if len(compressed) != byte_count:
+                raise ValueError("Downloaded rollout file size does not match its index.")
+            if hashlib.sha256(compressed).hexdigest() != digest.lower():
+                raise ValueError("Downloaded rollout file SHA-256 does not match its index.")
+            _rollout_file_cache.update(key=cache_key, data=compressed)
+
+    selected: list[dict[str, object]] = []
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as source:
+        row_number = 0
+        while row_number < offset + limit:
+            line = source.readline(MAX_ROLLOUT_LINE_BYTES + 1)
+            if not line:
+                break
+            if len(line) > MAX_ROLLOUT_LINE_BYTES:
+                raise ValueError("A rollout row exceeds the preview size limit.")
+            if line.strip():
+                if row_number >= offset:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("Rollout file contains a non-object row.")
+                    selected.append(row)
+                row_number += 1
+
+    return {
+        "id": file_id,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "rows": selected,
+        "download_url": url,
+    }
 
 
 def parse_waiting_queue(site_data: object) -> tuple[list[dict[str, object]], int]:
@@ -204,6 +374,134 @@ def finite_number(value: object) -> float | None:
         return None
     result = float(value)
     return result if math.isfinite(result) else None
+
+
+def project_sprt(mining: object) -> dict[str, object]:
+    sprt = mining.get("sprt") if isinstance(mining, dict) else None
+    raw_carried = sprt.get("carried") if isinstance(sprt, dict) else None
+    if not isinstance(raw_carried, list):
+        return {
+            "available": False,
+            "error": "SPRT track data is not published by mining.json.",
+            "carried": [],
+        }
+
+    carried: list[dict[str, object]] = []
+    for row in raw_carried:
+        if not isinstance(row, dict):
+            return {
+                "available": False,
+                "error": "mining.json contains an invalid SPRT track.",
+                "carried": [],
+            }
+        uid = row.get("uid")
+        rounds = row.get("rounds")
+        score = finite_number(row.get("score"))
+        pooled_delta = finite_number(row.get("pooled_delta"))
+        if (
+            type(uid) is not int
+            or type(rounds) is not int
+            or rounds < 0
+            or score is None
+            or pooled_delta is None
+        ):
+            return {
+                "available": False,
+                "error": "mining.json contains an invalid SPRT track.",
+                "carried": [],
+            }
+        carried.append(
+            {
+                "uid": uid,
+                "score": score,
+                "rounds": rounds,
+                "pooled_delta": pooled_delta,
+                "first_round_id": row.get("first_round_id"),
+            }
+        )
+
+    history: list[dict[str, object]] = []
+    raw_rounds = mining.get("history") if isinstance(mining, dict) else None
+    for round_data in raw_rounds if isinstance(raw_rounds, list) else []:
+        if not isinstance(round_data, dict):
+            continue
+        round_id = round_data.get("round_id")
+        round_sprt = round_data.get("sprt")
+        results = round_sprt.get("results") if isinstance(round_sprt, dict) else None
+        if not isinstance(round_id, str) or not isinstance(results, list):
+            continue
+        entries = round_data.get("entries")
+        hotkeys_by_uid = {
+            entry["uid"]: entry.get("hotkey")
+            for entry in entries if isinstance(entry, dict) and type(entry.get("uid")) is int
+        } if isinstance(entries, list) else {}
+        for row in results:
+            if not isinstance(row, dict):
+                return {
+                    "available": False,
+                    "error": "mining.json contains an invalid SPRT history row.",
+                    "carried": [],
+                    "history": [],
+                }
+            uid = row.get("uid")
+            rounds = row.get("rounds")
+            score = finite_number(row.get("score"))
+            pooled_delta = finite_number(row.get("pooled_delta"))
+            status = row.get("status")
+            if (
+                type(uid) is not int
+                or type(rounds) is not int
+                or rounds < 0
+                or score is None
+                or pooled_delta is None
+                or not isinstance(status, str)
+            ):
+                return {
+                    "available": False,
+                    "error": "mining.json contains an invalid SPRT history row.",
+                    "carried": [],
+                    "history": [],
+                }
+            hotkey = hotkeys_by_uid.get(uid)
+            history.append(
+                {
+                    "round_id": round_id,
+                    "uid": uid,
+                    "hotkey": hotkey if isinstance(hotkey, str) else None,
+                    "score": score,
+                    "rounds": rounds,
+                    "pooled_delta": pooled_delta,
+                    "status": status,
+                    "first_round_id": row.get("first_round_id"),
+                }
+            )
+    history.sort(key=lambda row: str(row["round_id"]))
+    previous_scores: dict[tuple[str, str], float] = {}
+    for row in history:
+        first_round_id = row.get("first_round_id")
+        track_key = (
+            str(first_round_id if isinstance(first_round_id, str) else row["round_id"]),
+            str(row["hotkey"] if isinstance(row["hotkey"], str) else f"uid:{row['uid']}"),
+        )
+        previous_score = previous_scores.get(track_key, 0.0)
+        row["step"] = row["score"] - previous_score
+        previous_scores[track_key] = row["score"]
+
+    return {
+        "available": True,
+        "error": None,
+        "carried": carried,
+        "history": history,
+        "alpha": finite_number(sprt.get("alpha")),
+        "beta": finite_number(sprt.get("beta")),
+        "upper_bound": finite_number(sprt.get("A")),
+        "lower_bound": finite_number(sprt.get("B")),
+        "delta1": finite_number(sprt.get("delta1")),
+        "shared_sd": finite_number(sprt.get("shared_sd")),
+        "clip_z": finite_number(sprt.get("clip_z")),
+        "min_rounds": sprt.get("min_rounds"),
+        "carry_cap": sprt.get("carry_cap"),
+    }
 
 
 def project_reconfirmations(mining: object) -> list[dict[str, object]]:
@@ -714,6 +1012,7 @@ def create_snapshot() -> dict[str, object]:
         "kings": (
             mining.get("kings", []) if isinstance(mining.get("kings"), list) else []
         ),
+        "sprt": project_sprt(mining),
         "reconfirmations": project_reconfirmations(mining),
         "neurons": enriched_neurons,
         "rounds": rounds,
@@ -769,6 +1068,16 @@ def get_mining_status(force: bool = False) -> dict[str, object]:
         current_round = (
             payload.get("round") if isinstance(payload.get("round"), dict) else None
         )
+        raw_service = payload.get("service")
+        service = (
+            {
+                name: raw_service[name]
+                for name in ("state", "reason", "next_open_at")
+                if isinstance(raw_service.get(name), str)
+            }
+            if isinstance(raw_service, dict)
+            else None
+        )
         result = {
             "accepting_submissions": accepting,
             "status": status,
@@ -777,6 +1086,7 @@ def get_mining_status(force: bool = False) -> dict[str, object]:
             "accepting_since": _mining_state["accepting_since"],
             "schema": payload.get("schema"),
             "phase": payload.get("phase"),
+            "service": service,
             "round": (
                 {
                     "round_id": current_round.get("round_id"),
@@ -2116,10 +2426,11 @@ PAGE = r"""<!doctype html>
 <meta name="color-scheme" content="dark"><title>Affine · SN120 dashboard</title>
 <style>
 :root{color-scheme:dark;--bg:#08090a;--panel:#0d0f11;--panel2:#111416;--line:#202427;--muted:#7d858a;--text:#e5e8e9;--soft:#aab1b5;--green:#94c8a4;--red:#d48b87;--amber:#cdbb83;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font:12px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);letter-spacing:.005em}button,input{font:inherit;color:inherit}button{background:#121516;border:1px solid var(--line);border-radius:4px;padding:6px 9px;cursor:pointer}button:hover{border-color:#596166}button:disabled{opacity:.45;cursor:default}a{color:inherit;text-decoration:none}.shell{max-width:1480px;margin:auto;padding:0 24px}header{height:58px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.brand{font-weight:620;letter-spacing:.11em;font-size:12px}.brand span{color:var(--muted);font-weight:400;letter-spacing:0;margin-left:10px}.header-right{display:flex;align-items:center;gap:14px;color:var(--muted);font-size:11px}.led{display:inline-block;width:6px;height:6px;border-radius:50%;background:#7cb58a;margin-right:6px}.led.off{background:#805f5b}.mono,.addr,.num,.uid{font-family:var(--mono);font-variant-numeric:tabular-nums}.intro{display:flex;justify-content:space-between;align-items:end;padding:23px 0 16px}.intro h1{font-size:16px;line-height:1.2;font-weight:550;margin:0 0 5px}.intro p{font-size:11px;color:var(--muted);margin:0}.actions{display:flex;gap:8px;align-items:center}.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--line);background:var(--line);gap:1px;margin-bottom:16px}.stat{background:var(--panel);padding:11px 13px;min-height:65px}.stat label{font-size:10px;color:var(--muted);display:block;margin-bottom:5px}.stat strong{font:500 17px/1.2 var(--mono);letter-spacing:-.04em}.stat small{color:var(--muted);margin-left:7px;font:10px var(--mono)}.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:9px}.search{flex:1;min-width:120px}.search input,.transfer-form input{width:100%;height:31px;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 10px;outline:none}.search input:focus,.transfer-form input:focus{border-color:#596166}.tabs{display:flex;gap:3px;background:var(--panel);padding:3px;border:1px solid var(--line);border-radius:5px}.tabs button{border:0;background:transparent;color:var(--muted);padding:5px 9px}.tabs button.active{background:#24292c;color:var(--text)}.table-wrap{overflow:auto;border:1px solid var(--line);background:var(--panel)}table{width:100%;border-collapse:collapse;white-space:nowrap}th{position:sticky;top:0;background:#0f1113;color:var(--muted);font-size:10px;font-weight:500;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}td{padding:7px 10px;border-bottom:1px solid #191d20;vertical-align:middle}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#121618}.right{text-align:right}.addr{font-size:10px;color:#c6cbcd}.muted{color:var(--muted)}.num{font-size:11px}.uid{color:#c0c6c9}.badge{display:inline-block;padding:2px 6px;border:1px solid #29302e;border-radius:3px;color:var(--green);font:10px var(--mono);text-transform:uppercase}.badge.red{border-color:#382a29;color:var(--red)}.badge.queued{border-color:#34312a;color:var(--amber)}.badge.neutral{border-color:var(--line);color:var(--muted)}.member{color:#d8dddf;font-size:10px}.section{margin-top:22px}.section-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px}.section h2{font-size:12px;font-weight:550;margin:0}.section-head p{font-size:10px;color:var(--muted);margin:0}.section-content{border:1px solid var(--line);background:var(--panel)}.split{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(270px,.7fr);gap:14px}.tiny{font-size:10px;color:var(--muted)}.transfer-form{display:flex;gap:7px;padding:11px;border-bottom:1px solid var(--line)}.transfer-form input{flex:1;min-width:0}.notice{font-size:10px;color:var(--muted);padding:10px 11px}.detail{padding:10px 12px;border-top:1px solid var(--line);background:#101315;color:var(--soft);font-size:11px;white-space:normal}.detail-row{cursor:pointer}.filters{display:flex;gap:10px;align-items:center}.filters select{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:5px 7px;color:var(--soft)}.source-status{display:flex;gap:12px;flex-wrap:wrap;margin:9px 0;color:var(--muted);font:10px var(--mono)}.source-status .bad{color:var(--red)}.footnote{color:var(--muted);font-size:10px;padding:9px 0 24px}.empty{padding:22px;text-align:center;color:var(--muted);font-size:11px}.hidden{display:none!important}.refreshing{opacity:.6}.mining-kit{display:flex;align-items:center;gap:12px;border:1px solid var(--line);background:var(--panel);padding:9px 11px;margin:0 0 10px;border-radius:4px}.mining-kit .mining-indicator{width:7px;height:7px;flex:none;border-radius:50%;background:var(--muted)}.mining-kit.open{border-color:#293b30}.mining-kit.open .mining-indicator{background:var(--green)}.mining-kit.paused .mining-indicator{background:var(--amber)}.mining-kit.blocked{border-color:#49302e}.mining-kit.blocked .mining-indicator{background:var(--red)}.mining-copy{min-width:0;flex:1}.mining-title{font-size:11px;font-weight:550}.mining-detail{font-size:10px;color:var(--muted)}.mining-tag{font:10px var(--mono);color:var(--muted);white-space:nowrap}.mining-kit.open .mining-tag{color:var(--green)}.mining-kit.blocked .mining-tag{color:var(--red)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);letter-spacing:.005em}button,input{font:inherit;color:inherit}button{background:#121516;border:1px solid var(--line);border-radius:4px;padding:6px 9px;cursor:pointer}button:hover{border-color:#596166}button:disabled{opacity:.45;cursor:default}a{color:inherit;text-decoration:none}.shell{max-width:1480px;margin:auto;padding:0 24px}header{height:58px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.brand{font-weight:620;letter-spacing:.11em;font-size:12px}.brand span{color:var(--muted);font-weight:400;letter-spacing:0;margin-left:10px}.carla-link{margin-left:14px;padding:4px 9px;border:1px solid #293b30;border-radius:999px;color:var(--green);font-size:10px;font-weight:550;letter-spacing:.14em;text-decoration:none}.carla-link:hover{border-color:#5a8f6a;background:#121a16}.header-right{display:flex;align-items:center;gap:14px;color:var(--muted);font-size:11px}.led{display:inline-block;width:6px;height:6px;border-radius:50%;background:#7cb58a;margin-right:6px}.led.off{background:#805f5b}.mono,.addr,.num,.uid{font-family:var(--mono);font-variant-numeric:tabular-nums}.intro{display:flex;justify-content:space-between;align-items:end;padding:23px 0 16px}.intro h1{font-size:16px;line-height:1.2;font-weight:550;margin:0 0 5px}.intro p{font-size:11px;color:var(--muted);margin:0}.actions{display:flex;gap:8px;align-items:center}.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--line);background:var(--line);gap:1px;margin-bottom:16px}.stat{background:var(--panel);padding:11px 13px;min-height:65px}.stat label{font-size:10px;color:var(--muted);display:block;margin-bottom:5px}.stat strong{font:500 17px/1.2 var(--mono);letter-spacing:-.04em}.stat small{color:var(--muted);margin-left:7px;font:10px var(--mono)}.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:9px}.search{flex:1;min-width:120px}.search input,.transfer-form input{width:100%;height:31px;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 10px;outline:none}.search input:focus,.transfer-form input:focus{border-color:#596166}.tabs{display:flex;gap:3px;background:var(--panel);padding:3px;border:1px solid var(--line);border-radius:5px}.tabs button{border:0;background:transparent;color:var(--muted);padding:5px 9px}.tabs button.active{background:#24292c;color:var(--text)}.table-wrap{overflow:auto;border:1px solid var(--line);background:var(--panel)}table{width:100%;border-collapse:collapse;white-space:nowrap}th{position:sticky;top:0;background:#0f1113;color:var(--muted);font-size:10px;font-weight:500;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}td{padding:7px 10px;border-bottom:1px solid #191d20;vertical-align:middle}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#121618}.right{text-align:right}.addr{font-size:10px;color:#c6cbcd}.muted{color:var(--muted)}.num{font-size:11px}.uid{color:#c0c6c9}.badge{display:inline-block;padding:2px 6px;border:1px solid #29302e;border-radius:3px;color:var(--green);font:10px var(--mono);text-transform:uppercase}.badge.red{border-color:#382a29;color:var(--red)}.badge.queued{border-color:#34312a;color:var(--amber)}.badge.neutral{border-color:var(--line);color:var(--muted)}.member{color:#d8dddf;font-size:10px}.section{margin-top:22px}.section-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px}.section h2{font-size:12px;font-weight:550;margin:0}.section-head p{font-size:10px;color:var(--muted);margin:0}.section-content{border:1px solid var(--line);background:var(--panel)}.split{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(270px,.7fr);gap:14px}.tiny{font-size:10px;color:var(--muted)}.transfer-form{display:flex;gap:7px;padding:11px;border-bottom:1px solid var(--line)}.transfer-form input{flex:1;min-width:0}.notice{font-size:10px;color:var(--muted);padding:10px 11px}.detail{padding:10px 12px;border-top:1px solid var(--line);background:#101315;color:var(--soft);font-size:11px;white-space:normal}.detail-row{cursor:pointer}.filters{display:flex;gap:10px;align-items:center}.filters select{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:5px 7px;color:var(--soft)}.source-status{display:flex;gap:12px;flex-wrap:wrap;margin:9px 0;color:var(--muted);font:10px var(--mono)}.source-status .bad{color:var(--red)}.footnote{color:var(--muted);font-size:10px;padding:9px 0 24px}.empty{padding:22px;text-align:center;color:var(--muted);font-size:11px}.hidden{display:none!important}.refreshing{opacity:.6}.mining-kit{display:flex;align-items:center;gap:12px;border:1px solid var(--line);background:var(--panel);padding:9px 11px;margin:0 0 10px;border-radius:4px}.mining-kit .mining-indicator{width:7px;height:7px;flex:none;border-radius:50%;background:var(--muted)}.mining-kit.open{border-color:#293b30}.mining-kit.open .mining-indicator{background:var(--green)}.mining-kit.paused .mining-indicator{background:var(--amber)}.mining-kit.blocked{border-color:#49302e}.mining-kit.blocked .mining-indicator{background:var(--red)}.mining-copy{min-width:0;flex:1}.mining-title{font-size:11px;font-weight:550}.mining-detail{font-size:10px;color:var(--muted)}.mining-tag{font:10px var(--mono);color:var(--muted);white-space:nowrap}.mining-kit.open .mining-tag{color:var(--green)}.mining-kit.blocked .mining-tag{color:var(--red)}
 @media(max-width:850px){.shell{padding:0 14px}.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.split{grid-template-columns:1fr}.intro{align-items:flex-start;gap:12px}.header-right{gap:8px}}@media(max-width:560px){.shell{padding:0 10px}header{height:50px}.intro{padding-top:17px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat{padding:9px 10px}.stat strong{font-size:15px}.toolbar{flex-wrap:wrap}.search{flex-basis:100%}.tabs{order:2}.actions{font-size:10px}.header-right span:last-child{display:none}td,th{padding-left:8px;padding-right:8px}.addr{font-size:9px}}
 .table-wrap{max-height:62vh;scrollbar-color:#485054 #111416;scrollbar-width:thin}.table-wrap::-webkit-scrollbar{width:9px;height:9px}.table-wrap::-webkit-scrollbar-thumb{background:#394044;border:2px solid #111416;border-radius:8px}.table-wrap::-webkit-scrollbar-track{background:#111416}.analysis-head{display:flex;align-items:center;gap:10px;padding:11px;border-bottom:1px solid var(--line)}.analysis-head button{white-space:nowrap}.analysis-status{font-size:10px;color:var(--muted);min-width:0;flex:1}.analysis-warning{padding:10px 11px;color:var(--amber);font-size:10px;border-bottom:1px solid var(--line)}.group-detail{white-space:normal;max-width:680px;line-height:1.9}.group-detail .addr{display:inline-block;margin-right:10px}.error-text{color:var(--red)}.meter{height:2px;background:#252a2d;margin-top:6px;overflow:hidden}.meter span{display:block;height:100%;background:#91b99b;width:0;transition:width .2s}.pill-list{display:flex;gap:5px;flex-wrap:wrap}
-.owner-coldkeys{display:flex;flex-wrap:wrap;gap:4px 8px;max-width:420px;white-space:normal}.owner-label{display:block;margin-bottom:4px}.turn-modal{width:min(720px,calc(100vw - 24px));max-height:82vh;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text)}.turn-modal::backdrop{background:#000b;backdrop-filter:blur(2px)}.turn-modal-head{display:flex;align-items:start;justify-content:space-between;gap:16px;padding:13px;border-bottom:1px solid var(--line)}.turn-modal-head h2{margin:0;font-size:13px;font-weight:550}.turn-modal-body{max-height:65vh;overflow:auto;padding:12px;scrollbar-color:#485054 #111416;scrollbar-width:thin}.turn-uid-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.turn-uid-group{min-width:0;padding:10px;border:1px solid var(--line);border-radius:4px}.turn-uid-group h3{margin:0 0 8px;font-size:11px;font-weight:550;text-transform:capitalize}.turn-uid-list{display:flex;gap:5px;flex-wrap:wrap}.turn-uid-chip{padding:3px 6px;border:1px solid var(--line);border-radius:3px;font:10px var(--mono);color:var(--soft)}.turn-uid-chip.held{color:var(--amber)}.score-history-table{min-width:500px}.score-history-table td.num{font-family:var(--mono);font-variant-numeric:tabular-nums;text-align:right}.score-history-table td:first-child{font-family:var(--mono)}@media(max-width:560px){.turn-uid-groups{grid-template-columns:1fr}}
+.owner-coldkeys{display:flex;flex-wrap:wrap;gap:4px 8px;max-width:420px;white-space:normal}.owner-label{display:block;margin-bottom:4px}.turn-modal{width:min(720px,calc(100vw - 24px));max-height:82vh;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text)}.turn-modal::backdrop{background:#000b;backdrop-filter:blur(2px)}.turn-modal-head{display:flex;align-items:start;justify-content:space-between;gap:16px;padding:13px;border-bottom:1px solid var(--line)}.turn-modal-head h2{margin:0;font-size:13px;font-weight:550}.turn-modal-body{max-height:65vh;overflow:auto;padding:12px;scrollbar-color:#485054 #111416;scrollbar-width:thin}.turn-uid-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.turn-uid-group{min-width:0;padding:10px;border:1px solid var(--line);border-radius:4px}.turn-uid-group h3{margin:0 0 8px;font-size:11px;font-weight:550;text-transform:capitalize}.turn-uid-list{display:flex;gap:5px;flex-wrap:wrap}.turn-uid-chip{padding:3px 6px;border:1px solid var(--line);border-radius:3px;font:10px var(--mono);color:var(--soft)}.turn-uid-chip.held{color:var(--amber)}.score-history-table{min-width:500px}.score-history-table td.num{font-family:var(--mono);font-variant-numeric:tabular-nums;text-align:right}.score-history-table td:first-child{font-family:var(--mono)}
+.sprt-modal-table{max-height:30vh}.sprt-modal-table table{min-width:740px}@media(max-width:560px){.turn-uid-groups{grid-template-columns:1fr}}
 .slots-heading-link{color:var(--soft);font-size:10px}.slots-heading-link:hover{text-decoration:underline}
 .slots-overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;margin:12px 0;background:var(--line);border:1px solid var(--line)}
 .slots-overview>div{min-width:0;background:var(--panel);padding:10px 12px}.slots-overview label{display:block;margin-bottom:5px;color:var(--muted);font-size:10px}
@@ -2132,6 +2443,20 @@ PAGE = r"""<!doctype html>
 .round-eval-controls label{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:10px}
 .round-eval-controls select,.round-eval-controls input{height:30px;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 8px;color:var(--soft)}
 .round-eval-controls input{min-width:220px}
+.sprt-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0}
+.sprt-controls label{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:10px}
+.sprt-controls select{height:30px;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 8px;color:var(--soft)}
+.sprt-controls input[type=checkbox]{accent-color:#91b99b}
+.sprt-top10{display:grid;gap:7px;margin:8px 0 16px}
+.sprt-top-row{display:grid;grid-template-columns:minmax(115px,180px) minmax(100px,1fr) 75px;align-items:center;gap:10px}
+.sprt-top-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft);font-size:10px}
+.sprt-chart-track{height:12px;position:relative;overflow:hidden;border-radius:3px;background:#252a2d}
+.sprt-chart-track:before{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:#d1d8d5;z-index:1}
+.sprt-chart-fill{position:absolute;top:0;height:100%}.sprt-chart-fill.positive{background:#75b58b}.sprt-chart-fill.negative{background:#c87670}
+.sprt-top-score{font:10px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+.sprt-table{max-height:46vh}.sprt-table table{min-width:950px}
+.sprt-history-table{max-height:48vh}.sprt-history-table table{min-width:900px}
+@media(max-width:560px){.sprt-top-row{grid-template-columns:minmax(80px,120px) minmax(70px,1fr) 60px;gap:6px}}
 .round-eval-counts{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}
 .round-eval-table{max-height:52vh}.round-eval-table table{min-width:1050px}
 .round-eval-prompt{white-space:normal;min-width:340px;max-width:760px;overflow-wrap:anywhere}
@@ -2161,111 +2486,106 @@ PAGE = r"""<!doctype html>
 .round-compare-count{font:11px var(--mono);font-variant-numeric:tabular-nums}
 @media(max-width:700px){.round-compare-overview{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:700px){.slots-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.slots-table{max-height:40vh}}
+.eval-stats{grid-template-columns:repeat(5,minmax(0,1fr));margin:12px 0}
+.eval-rules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+.eval-rule{border:1px solid var(--line);background:var(--panel);padding:10px 12px;color:var(--soft);font-size:11px}
+.eval-rule strong{display:block;color:var(--text);font-size:10px;margin-bottom:4px}
+.eval-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.eval-controls label{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:10px}
+.eval-controls input,.eval-controls select,.rollout-controls select{height:30px;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 8px;color:var(--soft)}
+.eval-controls input{min-width:220px}
+.eval-table{max-height:58vh}.eval-table table{min-width:1120px}
+.eval-detail-modal{width:min(980px,calc(100vw - 24px));max-height:88vh}
+.eval-detail-body{white-space:normal;overflow:auto;max-height:76vh;padding:14px}
+.eval-detail-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.eval-detail-grid>div{border:1px solid var(--line);padding:8px;min-width:0}.eval-detail-grid label{display:block;color:var(--muted);font-size:10px}.eval-detail-grid strong{display:block;overflow-wrap:anywhere;font:11px var(--mono);margin-top:4px}
+.outcome-sequence{max-height:44vh;overflow:auto;padding:10px;background:#090b0c;border:1px solid var(--line);font:10px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.rollout-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.rollout-controls select{max-width:min(620px,80vw)}
+.rollout-list{display:grid;gap:8px}
+.rollout-item{border:1px solid var(--line);background:var(--panel);padding:10px 12px}
+.rollout-item summary{cursor:pointer;color:var(--soft);font-size:11px}
+.rollout-item pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:38vh;overflow:auto;background:#090b0c;border:1px solid var(--line);padding:9px;color:var(--text);font:10px/1.5 var(--mono)}
+.rollout-meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;color:var(--muted);font:10px var(--mono)}
+.rollout-pager{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:8px 0;color:var(--muted);font-size:10px}
+@media(max-width:700px){.eval-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.eval-rules{grid-template-columns:1fr}.eval-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body><div class="shell">
-<header><div class="brand">AFFINE <span>NETWORK / 120 · V2</span></div><div class="header-right"><a class="slots-heading-link" href="https://affine.io/slots">Slots ↗</a><span><i class="led" id="live-led"></i><span id="live-state">connecting</span></span><span id="block-label">FINNEY · —</span></div></header>
+<header><div class="brand">AFFINE <span>NETWORK / 120 · LIQUID EVALS</span><a class="carla-link" id="carla-chat" href="/">CARLA</a></div><div class="header-right" id="live-header"><span><i class="led" id="live-led-evals"></i><span id="live-state-evals">connecting</span></span></div></header>
 <main>
-<div class="intro"><div><h1>Subnet monitor</h1><p>Current UIDs, transfer-linked coldkeys and AFFiNE v2 rounds</p></div><div class="actions"><span id="updated" class="tiny">—</span><button id="refresh">Refresh</button></div></div>
-<div class="stats">
-<div class="stat"><label>Registered UIDs</label><strong id="s-registered">—</strong></div>
-<div class="stat"><label>Current coldkeys</label><strong id="s-coldkeys">—</strong></div>
-<div class="stat"><label>Current v2 round</label><strong id="s-round">—</strong></div>
-<div class="stat"><label>Recent v2 history</label><strong id="s-history">—</strong><small>feed window</small></div>
-<div class="stat"><label>Network phase</label><strong id="s-phase">—</strong></div>
-</div>
-<div id="queue-preview" class="notice"></div>
-<section id="mining-kit" class="mining-kit" aria-live="polite" aria-atomic="true">
- <i class="mining-indicator" aria-hidden="true"></i>
- <div class="mining-copy"><div id="mining-title" class="mining-title">Checking AFFiNE v2 status…</div><div id="mining-detail" class="mining-detail">AFFiNE mining.json · checking every 10 seconds</div></div>
- <span id="mining-tag" class="mining-tag">CHECKING</span>
-</section>
+<div class="intro"><div><h1>SN120 public evaluations</h1><p>Live async evals, confirmations, payouts and public rollouts</p></div><div class="actions"><span id="updated" class="tiny">—</span><button id="refresh">Refresh</button></div></div>
 <div class="toolbar">
- <label class="search"><input id="search" type="search" placeholder="Filter UID, hotkey, coldkey, round…" autocomplete="off"></label>
- <nav class="tabs" aria-label="Dashboard pages"><button class="active" data-tab="neurons" aria-pressed="true">UIDs</button><button data-tab="groups" aria-pressed="false">Owner groups</button><button data-tab="rounds" aria-pressed="false">V2 rounds</button><button data-tab="round-evals" aria-pressed="false">Round evals</button><button data-tab="slots" aria-pressed="false">Slots</button></nav>
- <div class="filters"><select id="role"><option value="all">All roles</option><option value="miner">Miners</option><option value="validator">Validators</option></select></div>
+ <label class="search legacy-only"><input id="search" type="search" placeholder="Filter coldkey, UID, or round…" autocomplete="off"></label>
+ <nav class="tabs" aria-label="Dashboard pages"><button class="active" data-tab="live-evals" aria-pressed="true">Live evals</button><button data-tab="groups" aria-pressed="false">Owner groups</button></nav>
 </div>
-<section id="slots-panel" class="section hidden">
- <div class="section-head"><h2>Slots · SN120 mechanism 1</h2><p><a class="slots-heading-link" href="https://affine.io/slots">Full Slots page ↗</a></p></div>
- <p class="slots-note">Slots receives 10% of SN120 emission. Active seats and the registration queue are live; coldkeys are public on-chain addresses and UIDs are resolved against the current metagraph.</p>
- <div class="slots-overview">
-  <div><label>Cycle</label><strong id="slots-cycle">—</strong></div>
-  <div><label>Current king</label><strong id="slots-king">—</strong></div>
-  <div><label>Slots queue</label><strong id="slots-queue-count">—</strong></div>
-  <div><label>V2 queue</label><strong id="v2-queue-count">—</strong></div>
+<section id="live-evals-panel" class="section">
+ <div class="eval-stats">
+  <div class="stat"><label>Evaluating now</label><strong id="live-inflight">—</strong></div>
+  <div class="stat"><label>Waiting</label><strong id="live-waiting">—</strong></div>
+  <div class="stat"><label>Finished</label><strong id="live-finished">—</strong></div>
+  <div class="stat"><label>Gate wins</label><strong id="live-gate-wins">—</strong></div>
+  <div class="stat"><label>Published candidate rollouts</label><strong id="live-rollout-count">—</strong></div>
  </div>
- <div id="slots-live-status" class="notice">Loading live Slots state…</div>
- <div class="table-wrap slots-table"><table><thead><tr><th>Slot</th><th>Current UID</th><th>Hotkey</th><th>Coldkey</th><th>Tenure</th><th>Score</th><th>Tasks</th><th>Batches</th><th>Status</th></tr></thead><tbody id="slots-active-body"></tbody></table><div id="slots-active-empty" class="empty hidden">Active Slots data is unavailable.</div></div>
- <div class="section-head" style="margin-top:14px"><h2>Slots registration queue</h2><p id="slots-queue-caption"></p></div>
- <div class="table-wrap slots-queue"><table><thead><tr><th>Position</th><th>Current UID</th><th>Hotkey</th><th>Coldkey</th><th>Requested</th></tr></thead><tbody id="slots-queue-body"></tbody></table><div id="slots-queue-empty" class="empty hidden">Slots registration queue is unavailable.</div></div>
- <div class="section-head" style="margin-top:14px"><h2>V2 waiting queue</h2><p id="v2-queue-caption"></p></div>
- <div class="table-wrap slots-queue"><table><thead><tr><th>Position</th><th>Current UID</th><th>Hotkey</th><th>Coldkey</th><th>Zone</th><th>Held</th></tr></thead><tbody id="v2-queue-body"></tbody></table><div id="v2-queue-empty" class="empty hidden">V2 waiting queue is unavailable.</div></div>
+ <div class="eval-rules">
+  <div class="eval-rule"><strong>Async admission</strong><span id="live-rule-eval">—</span></div>
+  <div class="eval-rule"><strong>Gate → confirmation</strong><span id="live-rule-gate-confirm">—</span></div>
+  <div class="eval-rule"><strong>Payout</strong><span id="live-rule-payout">—</span></div>
+ </div>
+ <div class="section-head"><h2>Evaluations</h2><p id="live-head">Current head unavailable</p></div>
+ <div id="live-evals-status" class="notice">Loading public eval feed…</div>
+ <div class="eval-controls">
+  <label>Phase <select id="eval-phase-filter"><option value="all">All phases</option><option value="gate">Gate</option><option value="confirm">Confirm</option></select></label>
+  <label>Status <select id="eval-status-filter"><option value="all">All statuses</option></select></label>
+  <label>Find eval <input id="eval-search" type="search" placeholder="UID, hotkey, seat, batch hash…" autocomplete="off"></label>
+ </div>
+ <div class="table-wrap eval-table"><table><thead><tr><th>State</th><th>Phase</th><th>UID</th><th>Hotkey</th><th>Verdict</th><th class="right">z</th><th class="right">Pass rate</th><th class="right">King pass rate</th><th class="right">Δ pp</th><th class="right">Tasks</th><th>Started / prepared</th><th>Finished</th><th></th></tr></thead><tbody id="live-evals-body"></tbody></table><div id="live-evals-empty" class="empty hidden">No evaluations match these filters.</div></div>
+ <div class="section-head" style="margin-top:16px"><h2>Current payout weights</h2><p id="live-weights-summary">Published chain weights</p></div>
+ <div class="table-wrap"><table><thead><tr><th>UID</th><th class="right">Weight</th></tr></thead><tbody id="live-weights-body"></tbody></table><div id="live-weights-empty" class="empty hidden">No payout weights are published.</div></div>
+ <div class="section-head" style="margin-top:20px"><h2>Public rollout browser</h2><p id="rollout-index-summary">Loading rollout index…</p></div>
+ <div id="rollout-index-notice" class="notice">Rollouts include prompt, completion, gold answer and reward; miners' submitted batches stay private.</div>
+ <div class="rollout-controls"><label>Public file <select id="rollout-file"></select></label><button id="rollout-load" type="button">Load rollout rows</button><a id="rollout-download" class="slots-heading-link" target="_blank" rel="noopener noreferrer" hidden>Download gzip JSONL ↗</a><span id="rollout-page-label" class="tiny">—</span><button id="rollout-prev" type="button" disabled>Previous</button><button id="rollout-next" type="button" disabled>Next</button></div>
+ <div id="rollout-status" class="notice">Choose a public file and load up to 25 rows. Compressed file size and SHA-256 are checked against the public index.</div>
+ <div id="rollout-list" class="rollout-list"></div>
 </section>
-<section id="neurons-panel" class="table-wrap">
-<table><thead><tr><th>UID</th><th>Hotkey</th><th>Coldkey</th><th class="right">Emission α*</th><th class="right">Incentive</th><th class="right">Dividends</th><th>Latest v2 entry</th></tr></thead><tbody id="neurons-body"></tbody></table><div id="neurons-empty" class="empty hidden">No matching UIDs.</div>
-</section>
-<section id="groups-panel" class="section hidden">
+<section id="groups-panel" class="section hidden legacy-only">
  <div class="section-head"><h2>Coldkey owners and transfer-linked groups</h2><p>Likely shared control · heuristic only</p></div>
  <div class="section-content">
   <div class="analysis-head"><button id="analyze">Analyze transfers</button><div class="analysis-status"><div id="analysis-message">Analyze all current coldkeys using public Taomarketcap transfer history.</div><div class="meter"><span id="analysis-meter"></span></div></div></div>
   <div id="analysis-warning" class="analysis-warning hidden"></div>
-  <div class="table-wrap"><table><thead><tr><th>Owner coldkeys</th><th class="right">Transfers</th><th class="right">V2 attempts</th><th class="right">Rounds</th><th class="right">Wins</th><th class="right">Active</th><th class="right">Back*</th><th class="right">Front*</th><th class="right">Normal*</th><th>Remaining UIDs*</th><th>UID scores</th><th>Latest round</th></tr></thead><tbody id="groups-body"></tbody><tfoot><tr><td colspan="12" class="tiny">UID scores are completed-round entries mapped by currently registered hotkeys; only entries with a public z-score or score delta appear. Score Δ is candidate minus head pass rate, in percentage points.</td></tr></tfoot></table><div id="groups-empty" class="empty">Run the transfer analysis to find owners.</div></div>
+  <div class="table-wrap"><table><thead><tr><th>Owner coldkeys</th><th class="right">Transfers</th><th class="right">V2 attempts</th><th class="right">Rounds</th><th class="right">Wins</th><th class="right">Active</th><th class="right">Back*</th><th class="right">Front*</th><th class="right">Normal*</th><th>Remaining UIDs*</th><th>UID scores</th><th>SPRT S (sum so far)</th><th>Latest round</th></tr></thead><tbody id="groups-body"></tbody><tfoot><tr><td colspan="13" class="tiny">UID scores are completed-round entries mapped by currently registered hotkeys; only entries with a public z-score or score delta appear. Score Δ is candidate minus head pass rate, in percentage points. SPRT S is the cumulative sum of per-round likelihood-ratio steps for currently carried UIDs. Crown threshold A: <span id="groups-sprt-upper">—</span>; scores are published in mining.json.</td></tr></tfoot></table><div id="groups-empty" class="empty">Run the transfer analysis to find owners.</div></div>
  </div>
 </section>
-<section id="rounds-panel" class="section hidden">
- <div class="section-head"><h2>V2 round ledger</h2><p id="round-summary">Recent public feed history; full archive counts appear after analysis.</p></div>
- <div class="table-wrap"><table><thead><tr><th>Round</th><th>Phase / outcome</th><th class="right">Entries</th><th class="right">Seats</th><th>Winner UID</th><th>Opened</th><th>Closed</th></tr></thead><tbody id="rounds-body"></tbody></table><div id="rounds-empty" class="empty hidden">No v2 rounds are available.</div></div>
- <div class="section-head" style="margin-top:16px"><h2>Winner reconfirmation</h2><p id="reconfirmation-summary">Live scores from the mining.json history window.</p></div>
- <div class="slots-overview reconfirmation-overview">
-  <div><label>Paid results</label><strong id="reconfirmation-paid">—</strong></div>
-  <div><label>Unpaid / no decision</label><strong id="reconfirmation-unpaid">—</strong></div>
-  <div><label>Awaiting score</label><strong id="reconfirmation-awaiting">—</strong></div>
-  <div><label>History rounds</label><strong id="reconfirmation-round-count">—</strong></div>
- </div>
- <p class="slots-note">Δ is the fresh paired pass-rate difference in percentage points; SE is its standard error. No-decision outcomes show no score, not a zero. Paid kings older than the history window remain listed, but their reconfirmation score is not available here. This view refreshes with mining.json every 30 seconds.</p>
- <div class="table-wrap reconfirmation-table"><table><thead><tr><th>Scored round</th><th>Winner round</th><th>Winner UID</th><th class="right">Δ (pp)</th><th class="right">SE (pp)</th><th class="right">z (bar 1.00)</th><th>New / old pass rate</th><th class="right">Tasks</th><th>Payout</th></tr></thead><tbody id="reconfirmations-body"></tbody></table><div id="reconfirmations-empty" class="empty hidden">No reconfirmation results are available.</div></div>
-</section>
-<section id="round-evals-panel" class="section hidden">
- <div class="section-head"><h2>Round eval tasks</h2><p id="round-eval-summary">Published completed-round draws · 2,000 eval tasks per round</p></div>
- <div class="round-eval-controls">
-  <label>Round <select id="round-eval-select"></select></label>
-  <label>Category <select id="round-eval-category"><option value="all">All categories</option></select></label>
-  <label>Find task or prompt <input id="round-eval-search" type="search" placeholder="Task ID or prompt…" autocomplete="off"></label>
-  <button id="round-eval-refresh" type="button">Refresh eval data</button>
- </div>
- <div id="round-eval-status" class="notice">Eval task data has not been loaded.</div>
- <div id="round-eval-counts" class="round-eval-counts"></div>
- <div class="table-wrap round-eval-table"><table><thead><tr><th>Task ID</th><th>Category</th><th>Group</th><th>Source details</th><th>Prompt</th></tr></thead><tbody id="round-eval-body"></tbody></table><div id="round-eval-empty" class="empty hidden">No matching eval tasks.</div></div>
- <div class="round-eval-pager"><span id="round-eval-page">—</span><button id="round-eval-prev" type="button">Previous</button><button id="round-eval-next" type="button">Next</button></div>
- <div class="section-head" style="margin-top:18px"><h2>Origin (null M) vs winner outcomes</h2><p>Compares every non-anchor round eval task by task ID; P is pass, F is fail, C is capped, and E is an evaluator error.</p></div>
- <div id="round-compare-summary" class="round-compare-summary">Origin/winner comparison has not loaded.</div>
- <div id="round-compare-overview" class="round-compare-overview"></div>
- <div id="round-compare-counts" class="round-eval-counts"></div>
- <div class="table-wrap round-compare-breakdown"><table><thead><tr><th>Source category</th><th class="right">Task IDs</th><th class="right">Improved</th><th class="right">Regressed</th><th class="right">Unchanged</th><th class="right">Origin P rate</th><th class="right">Winner P rate</th><th class="right">Δ (pp)</th><th>Outcome distribution</th></tr></thead><tbody id="round-compare-breakdown-body"></tbody></table><div id="round-compare-breakdown-empty" class="empty hidden">No category breakdown available.</div></div>
- <div class="table-wrap round-compare-table"><table><thead><tr><th>Task ID</th><th>Category / source</th><th>Origin outcomes</th><th>Winner outcomes</th><th>Pass-rate change</th></tr></thead><tbody id="round-compare-body"></tbody></table><div id="round-compare-empty" class="empty hidden">No origin/winner eval outcomes are available for this round.</div></div>
- <div class="section-head" style="margin-top:20px"><h2>Winner's (king's) batch · task source breakdown</h2><p>Unique task IDs resolved by matching batch prompts to the source catalog.</p></div>
- <div id="round-king-batch-summary" class="round-compare-summary">Winner batch analysis has not loaded.</div>
- <div class="table-wrap round-king-batch-table"><table><thead><tr><th>Source category</th><th class="right">Unique task IDs</th><th class="right">Batch groups</th><th class="right">Rollouts</th><th class="right">Share of matched IDs</th></tr></thead><tbody id="round-king-batch-body"></tbody></table><div id="round-king-batch-empty" class="empty hidden">No winner batch category rows available.</div></div>
-</section>
-<div id="sources" class="source-status"></div>
-<p class="footnote">Owner groups are connected components of successful transfers between current coldkeys; this is a heuristic, not verified identity. Historical v2 attempts count archived entries for currently registered hotkeys; only applied winners count as wins. Active entries are separate from completed attempts. Back/front/normal counts and the UID dialog use AFFiNE's full waiting queue from site-data.json when available; otherwise the dashboard marks the mining.json preview as partial. Back means demoted, front means explicitly moved forward, and normal is the remaining queue zone.</p>
-<dialog id="turn-uids-modal" class="turn-modal">
+<p class="footnote legacy-only">Owner groups are linked by successful transfers between current coldkeys; this is a heuristic, not verified identity. Historical attempts count entries for currently registered hotkeys, and only applied winners count as wins. Queue zones and remaining UIDs use AFFiNE's published waiting queue when available.</p>
+<dialog id="eval-detail-modal" class="turn-modal eval-detail-modal">
+ <div class="turn-modal-head"><div><h2 id="eval-detail-title">Evaluation details</h2><p class="tiny">Published eval metadata and per-task verdicts</p></div><form method="dialog"><button aria-label="Close evaluation details">Close</button></form></div>
+ <div id="eval-detail-content" class="eval-detail-body"></div>
+</dialog>
+<dialog id="turn-uids-modal" class="turn-modal legacy-only">
  <div class="turn-modal-head"><div><h2 id="turn-uids-title">Remaining turn UIDs</h2><p id="turn-uids-caption" class="tiny"></p></div><form method="dialog"><button aria-label="Close dialog">Close</button></form></div>
  <div class="turn-modal-body"><div id="turn-uids-content" class="turn-uid-groups"></div></div>
 </dialog>
-<dialog id="score-history-modal" class="turn-modal">
- <div class="turn-modal-head"><div><h2 id="score-history-title">Consumed UID score history</h2><p id="score-history-caption" class="tiny"></p></div><form method="dialog"><button aria-label="Close score history">Close</button></form></div>
- <div class="turn-modal-body"><div class="table-wrap"><table class="score-history-table"><thead><tr><th>UID</th><th>Round</th><th class="right">z-score</th><th class="right">Score Δ (pp)</th><th class="right">SE</th><th>Status</th></tr></thead><tbody id="score-history-body"></tbody></table><div id="score-history-empty" class="empty hidden">No public scored entries for this owner.</div></div></div>
+<dialog id="score-history-modal" class="turn-modal legacy-only">
+ <div class="turn-modal-head"><div><h2 id="score-history-title">UID score history</h2><p id="score-history-caption" class="tiny"></p></div><form method="dialog"><button aria-label="Close score history">Close</button></form></div>
+ <div class="turn-modal-body">
+  <h3>Published UID evaluation scores</h3>
+  <div class="table-wrap"><table class="score-history-table"><thead><tr><th>UID</th><th>Round</th><th class="right">z-score</th><th class="right">Score Δ (pp)</th><th class="right">SE</th><th>Status</th></tr></thead><tbody id="score-history-body"></tbody></table><div id="score-history-empty" class="empty hidden">No public scored entries for this owner.</div></div>
+  <h3>SPRT running score by round</h3>
+  <p id="sprt-score-history-caption" class="tiny"></p>
+  <div class="table-wrap sprt-modal-table"><table><thead><tr><th>UID</th><th>Round</th><th class="right">Running S</th><th class="right">ΔS this round</th><th class="right">Rounds</th><th>Status</th></tr></thead><tbody id="sprt-score-history-body"></tbody></table><div id="sprt-score-history-empty" class="empty hidden">No per-round SPRT results for this group's registered hotkeys.</div></div>
+ </div>
 </dialog>
 </main></div>
 <script>
 const $=id=>document.getElementById(id);
-const pageRoutes={neurons:"uids",groups:"owner-groups",rounds:"v2-rounds","round-evals":"round-evals",slots:"slots"};
+const carlaChat=$("carla-chat");if(carlaChat){carlaChat.href=location.protocol+"//"+location.hostname+":8780/";carlaChat.title="Open Carla — Bittensor analyst chat (port 8780)";}
+document.querySelectorAll(".legacy-only").forEach(element=>element.classList.add("hidden"));
+ $("live-header").classList.remove("hidden");
+const pageRoutes={"live-evals":"live-evals",groups:"owner-groups"};
 const routePages=Object.fromEntries(Object.entries(pageRoutes).map(([page,route])=>[route,page]));
 const initialRoute=location.hash.slice(1);
-let snapshot=null,tab=routePages[initialRoute]||"neurons",searchText="",role="all",analysis=null,analysisTimer=null;
-let roundEvalIndex=null,roundEvalDetail=null,roundEvalLoading=false,roundEvalSearch="",roundEvalCategory="all",roundEvalPage=0;
-const roundEvalPageSize=100;
+let snapshot=null,tab=routePages[initialRoute]||"live-evals",searchText="",analysis=null,analysisTimer=null;
+let liveEvals=null,liveEvalRows=[],rolloutOffset=0,rolloutPageSize=25,rolloutLoading=false;
 const short=value=>value?value.slice(0,7)+"…"+value.slice(-5):"—";
 const fmt=(value,digits=3)=>Number.isFinite(value)?value.toLocaleString("en-US",{maximumFractionDigits:digits}):"—";
 const addr=value=>{const a=document.createElement("span");a.className="addr";a.textContent=short(value);a.title=value||"";return a};
@@ -2284,12 +2604,96 @@ function renderNeurons(){
  }
  $("neurons-empty").classList.toggle("hidden",visible>0);
 }
+function renderSprt(){
+ const sprt=snapshot.sprt||{},tracks=new Map((sprt.carried||[]).map(track=>[track.uid,track]));
+ const currentUids=new Set((snapshot.neurons||[]).map(row=>row.uid));
+ const trackedCount=[...tracks.keys()].filter(uid=>currentUids.has(uid)).length;
+ const records=(snapshot.neurons||[])
+  .filter(row=>!(role==="validator"&&!row.validator||role==="miner"&&row.validator))
+  .map(row=>({row,track:tracks.get(row.uid)||null}))
+  .filter(item=>$("sprt-show-untracked").checked||item.track)
+  .filter(({row,track})=>matches(row.uid,row.hotkey,row.coldkey,track?.score,track?.rounds,track?"carried":"not tracked"));
+ const sort=$("sprt-sort").value;
+ records.sort((left,right)=>{
+  if(!left.track||!right.track)return left.track? -1:right.track?1:left.row.uid-right.row.uid;
+  if(sort==="score-asc")return left.track.score-right.track.score;
+  if(sort==="uid-asc")return left.row.uid-right.row.uid;
+  if(sort==="rounds-desc")return right.track.rounds-left.track.rounds||right.track.score-left.track.score;
+  if(sort==="delta-desc")return right.track.pooled_delta-left.track.pooled_delta||right.track.score-left.track.score;
+  return right.track.score-left.track.score||left.row.uid-right.row.uid;
+ });
+ const body=$("sprt-body");body.replaceChildren();
+ for(const {row,track} of records){
+  const tr=document.createElement("tr");tr.append(td(String(row.uid)),td(addr(row.hotkey)),td(addr(row.coldkey)));
+  tr.append(td(track?fmt(track.score,4):"—",true),td(track?fmt(track.rounds,0):"—",true));
+  const pooledDelta=track?`${track.pooled_delta>0?"+":""}${fmt(track.pooled_delta*100,2)}`:"—";
+  tr.append(td(pooledDelta,true),td(track?"Carried":"Not tracked"));body.append(tr);
+ }
+ $("sprt-empty").classList.toggle("hidden",records.length>0);
+ $("sprt-summary").textContent=sprt.available
+  ?`${trackedCount} carried tracks among ${fmt(snapshot.stats.registered,0)} current UIDs · bounds A ${fmt(sprt.upper_bound,3)} / B ${fmt(sprt.lower_bound,3)}`
+  :sprt.error||"SPRT track data is unavailable.";
+
+ const history=sprt.history||[],historyRounds=new Set(history.map(item=>item.round_id));
+ const neuronsByUid=new Map((snapshot.neurons||[]).map(row=>[row.uid,row]));
+ const topScores=(sprt.carried||[])
+  .filter(track=>neuronsByUid.has(track.uid))
+  .map(track=>({...track,hotkey:neuronsByUid.get(track.uid).hotkey,status:"carried"}))
+  .sort((left,right)=>right.score-left.score||left.uid-right.uid)
+  .slice(0,10);
+ const chart=$("sprt-top10");chart.replaceChildren();
+ chart.setAttribute("role","list");chart.setAttribute("aria-label","Top currently carried SPRT scores");
+ const maxAbs=Math.max(...topScores.map(item=>Math.abs(item.score)),0);
+ for(const item of topScores){
+  const row=document.createElement("div");row.className="sprt-top-row";row.setAttribute("role","listitem");
+  const label=document.createElement("span");label.className="sprt-top-label";label.textContent=`UID ${item.uid} · ${short(item.hotkey)}`;
+  label.title=`UID ${item.uid} · ${item.hotkey||"hotkey unavailable"} · ${item.status||"scored"}`;
+  const track=document.createElement("div");track.className="sprt-chart-track";track.setAttribute("role","img");
+  track.setAttribute("aria-label",`UID ${item.uid} SPRT running score ${fmt(item.score,4)}`);
+  const fill=document.createElement("span"),magnitude=maxAbs?Math.abs(item.score)/maxAbs*50:0;
+  fill.className=`sprt-chart-fill ${item.score>=0?"positive":"negative"}`;
+  fill.style.width=`${magnitude}%`;fill.style.left=item.score>=0?"50%":`${50-magnitude}%`;track.append(fill);
+  const score=document.createElement("span");score.className="sprt-top-score";score.textContent=fmt(item.score,4);
+  row.append(label,track,score);chart.append(row);
+ }
+ $("sprt-top10-empty").classList.toggle("hidden",topScores.length>0);
+ $("sprt-top10-summary").textContent=`${topScores.length} currently carried tracks shown · dropped and other non-carried historical results are excluded · ${historyRounds.size} history rounds available below.`;
+
+ const roundFilter=$("sprt-round-filter"),previousRound=roundFilter.value||"all";
+ const roundCounts=new Map();
+ for(const item of history)roundCounts.set(item.round_id,(roundCounts.get(item.round_id)||0)+1);
+ roundFilter.replaceChildren();
+ const allOption=document.createElement("option");allOption.value="all";allOption.textContent=`All rounds · ${history.length} results`;roundFilter.append(allOption);
+ for(const [roundId,count] of [...roundCounts].sort(([left],[right])=>right.localeCompare(left))){
+  const option=document.createElement("option");option.value=roundId;option.textContent=`${roundId} · ${count} UIDs`;roundFilter.append(option);
+ }
+ roundFilter.value=roundCounts.has(previousRound)?previousRound:"all";
+ const selectedRound=roundFilter.value,historyRows=history
+  .filter(item=>(selectedRound==="all"||item.round_id===selectedRound)&&matches(item.round_id,item.uid,item.hotkey,item.score,item.status))
+  .sort((left,right)=>right.round_id.localeCompare(left.round_id)||right.score-left.score||left.uid-right.uid);
+ const historyBody=$("sprt-history-body");historyBody.replaceChildren();
+ for(const item of historyRows){
+  const row=document.createElement("tr");
+  row.append(td(item.round_id),td(String(item.uid)),td(item.hotkey?addr(item.hotkey):"—"));
+  row.append(td(fmt(item.score,4),true),td(fmt(item.rounds,0),true));
+  const delta=`${item.pooled_delta>0?"+":""}${fmt(item.pooled_delta*100,2)}`;
+  row.append(td(delta,true),td(item.status));historyBody.append(row);
+ }
+ $("sprt-history-empty").classList.toggle("hidden",historyRows.length>0);
+ $("sprt-history-summary").textContent=`${historyRows.length} cumulative track results · ${selectedRound==="all"?`${historyRounds.size} rounds in the mining.json history window`:selectedRound}.`;
+}
 function renderGroups(){
  const body=$("groups-body");body.replaceChildren();const groups=analysis?.data?.groups||[];let visible=0;
+ $("groups-sprt-upper").textContent=fmt(snapshot?.sprt?.upper_bound,3);
+ const sprtByUid=new Map((snapshot?.sprt?.carried||[]).map(track=>[track.uid,track]));
  groups.forEach((group,index)=>{
   const keys=group.coldkeys||[];
   if(!matches(...keys,group.latest_round))return;
   const turns=group.remaining_turn_uids||{},back=turns.back||[],front=turns.front||[],normal=turns.normal||[];
+  const groupSprt=(snapshot?.neurons||[])
+   .filter(neuron=>keys.includes(neuron.coldkey)&&sprtByUid.has(neuron.uid))
+   .map(neuron=>({uid:neuron.uid,track:sprtByUid.get(neuron.uid)}))
+   .sort((left,right)=>left.uid-right.uid);
   const tr=document.createElement("tr"),ownerCell=document.createElement("td"),ownerLabel=document.createElement("span");
   ownerLabel.className="badge "+(group.coldkey_count>1?"":"neutral");
   ownerLabel.textContent=group.coldkey_count>1?`${group.coldkey_count} linked coldkeys`:"single coldkey";
@@ -2303,7 +2707,15 @@ function renderGroups(){
   const scoreHistory=group.uid_score_history||[],scoredUids=new Set(scoreHistory.map(item=>item.uid));
   const scoreButton=document.createElement("button");scoreButton.type="button";scoreButton.dataset.scoreGroupIndex=String(index);scoreButton.textContent=`View scores · ${scoredUids.size} UIDs`;
   scoreButton.disabled=scoreHistory.length===0;
-  tr.append(ownerCell,td(fmt(group.transfer_count,0),true),td(fmt(group.attempts,0),true),td(fmt(group.rounds_entered,0),true),td(fmt(group.wins,0),true),td(fmt(group.active_entries,0),true),td(fmt(back.length,0),true),td(fmt(front.length,0),true),td(fmt(normal.length,0),true),td(uidButton),td(scoreButton),td(group.latest_round||"—"));
+  const sprtCell=document.createElement("td");
+  if(snapshot?.sprt?.available&&groupSprt.length){
+   const list=document.createElement("div");list.className="pill-list";
+   for(const {uid,track} of groupSprt){
+    const item=badge(`UID ${uid} · S ${track.score>0?"+":""}${fmt(track.score,3)} · ${track.rounds} rounds`);list.append(item);
+   }
+   sprtCell.append(list);
+  }else sprtCell.textContent=snapshot?.sprt?.available?"—":"Unavailable";
+  tr.append(ownerCell,td(fmt(group.transfer_count,0),true),td(fmt(group.attempts,0),true),td(fmt(group.rounds_entered,0),true),td(fmt(group.wins,0),true),td(fmt(group.active_entries,0),true),td(fmt(back.length,0),true),td(fmt(front.length,0),true),td(fmt(normal.length,0),true),td(uidButton),td(scoreButton),sprtCell,td(group.latest_round||"—"));
   body.append(tr);visible++;
  });
  $("groups-empty").classList.toggle("hidden",visible>0);
@@ -2332,7 +2744,7 @@ function openTurnUids(groupIndex){
 function openScoreHistory(groupIndex){
  const group=analysis?.data?.groups?.[groupIndex];if(!group)return;
  const history=group.uid_score_history||[],body=$("score-history-body");
- $("score-history-title").textContent=`Consumed UID scores · ${group.coldkey_count===1?"single coldkey":"linked coldkeys"}`;
+ $("score-history-title").textContent=`UID score history · ${group.coldkey_count===1?"single coldkey":"linked coldkeys"}`;
  $("score-history-caption").textContent=`${history.length} scored entries from ${new Set(history.map(item=>item.uid)).size} UIDs · current hotkeys · completed public round records`;
  body.replaceChildren();
  for(const item of history){
@@ -2343,6 +2755,23 @@ function openScoreHistory(groupIndex){
   body.append(row);
  }
  $("score-history-empty").classList.toggle("hidden",history.length>0);
+ const groupColdkeys=new Set(group.coldkeys||[]);
+ const groupHotkeys=new Set((snapshot?.neurons||[])
+  .filter(neuron=>groupColdkeys.has(neuron.coldkey))
+  .map(neuron=>neuron.hotkey));
+ const sprtHistory=(snapshot?.sprt?.history||[])
+  .filter(item=>item.hotkey&&groupHotkeys.has(item.hotkey))
+  .sort((left,right)=>left.round_id.localeCompare(right.round_id)||left.uid-right.uid);
+ const sprtBody=$("sprt-score-history-body");sprtBody.replaceChildren();
+ for(const item of sprtHistory){
+  const row=document.createElement("tr"),step=`${item.step>0?"+":""}${fmt(item.step,4)}`;
+  row.append(td(String(item.uid)),td(item.round_id),td(fmt(item.score,4),true),td(step,true),td(fmt(item.rounds,0),true),td(item.status));
+  sprtBody.append(row);
+ }
+ $("sprt-score-history-caption").textContent=sprtHistory.length
+  ?`${sprtHistory.length} cumulative results across ${new Set(sprtHistory.map(item=>item.round_id)).size} rounds · matched to currently registered group hotkeys. ΔS is this round's addition to running S; S resets when a track restarts.`
+  :"No published SPRT results match this group's currently registered hotkeys.";
+ $("sprt-score-history-empty").classList.toggle("hidden",sprtHistory.length>0);
  $("score-history-modal").showModal();
 }
 function renderRounds(){
@@ -2628,42 +3057,196 @@ function renderSources(){
   item.textContent=`${label}: ${state?.ok?"ok"+age:state?.error||"unavailable"}`;root.append(item);
  }
 }
+function outcomeText(value){
+ if(typeof value==="string")return value;
+ if(Array.isArray(value))return value.flat(Infinity).map(item=>typeof item==="string"?item:String(item??"")).join("");
+ return "";
+}
+function renderLiveEvals(){
+ if(!liveEvals)return;
+ const counts=liveEvals.counts||{},evals=liveEvals.evals||[];
+ const gateWins=evals.filter(item=>item.phase==="gate"&&item.status==="win").length;
+ $("live-inflight").textContent=fmt(counts.in_flight??liveEvals.in_flight?.length??0,0);
+ $("live-waiting").textContent=fmt(counts.waiting??liveEvals.waiting?.length??0,0);
+ $("live-finished").textContent=fmt(counts.finished??evals.length,0);
+ $("live-gate-wins").textContent=fmt(gateWins,0);
+ $("live-rollout-count").textContent=fmt(counts.candidate_rollouts??0,0);
+ const rules=liveEvals.rules||{};
+ $("live-rule-eval").textContent=rules.eval||"—";
+ $("live-rule-gate-confirm").textContent=[rules.gate,rules.confirm].filter(Boolean).join(" · ")||"—";
+ $("live-rule-payout").textContent=rules.payout||"—";
+ const head=liveEvals.head||{};
+ $("live-head").textContent=`Head ${head.version_id||"unavailable"} · Feed ${liveEvals.generated_at||"timestamp unavailable"}`;
+ $("live-weights-summary").textContent=`Computed ${liveEvals.weights?.computed_at||"time unavailable"} · block ${liveEvals.weights?.block??"—"}`;
+ const weightBody=$("live-weights-body");weightBody.replaceChildren();
+ const weights=liveEvals.weights?.weights;
+ if(weights&&typeof weights==="object"){
+  for(const [uid,weight] of Object.entries(weights).sort((a,b)=>Number(a[0])-Number(b[0]))){
+   const row=document.createElement("tr");row.append(td(uid),td(fmt(Number(weight)*100,3)+"%",true));weightBody.append(row);
+  }
+ }
+ $("live-weights-empty").classList.toggle("hidden",Boolean(weights&&Object.keys(weights).length));
+
+ liveEvalRows=[
+  ...(liveEvals.in_flight||[]).map(row=>({...row,_state:"in_flight"})),
+  ...(liveEvals.waiting||[]).map(row=>({...row,_state:"waiting"})),
+  ...evals.map(row=>({...row,_state:"finished"})),
+ ];
+ const statusSelect=$("eval-status-filter"),previousStatus=statusSelect.value||"all";
+ const statuses=[...new Set(liveEvalRows.map(row=>row.status||row._state))].sort();
+ statusSelect.replaceChildren();
+ const allOption=document.createElement("option");allOption.value="all";allOption.textContent="All statuses";statusSelect.append(allOption);
+ for(const status of statuses){const option=document.createElement("option");option.value=status;option.textContent=status.replaceAll("_"," ");statusSelect.append(option)}
+ statusSelect.value=statuses.includes(previousStatus)?previousStatus:"all";
+ const phase=$("eval-phase-filter").value,status=statusSelect.value,query=$("eval-search").value.trim().toLowerCase();
+ const visible=liveEvalRows.map((row,index)=>({row,index})).filter(({row})=>
+  (phase==="all"||row.phase===phase)&&
+  (status==="all"||(row.status||row._state)===status)&&
+  (!query||[row.uid,row.hotkey,row.seat,row.status,row.phase,row.batch_sha256].some(value=>String(value??"").toLowerCase().includes(query)))
+ );
+ const body=$("live-evals-body");body.replaceChildren();
+ for(const {row,index} of visible){
+  const tr=document.createElement("tr");
+  tr.append(td(row._state.replaceAll("_"," ")),td(row.phase||"—"),td(row.uid==null?"—":String(row.uid)),td(addr(row.hotkey)),td(row.status||row._state));
+  tr.append(td(fmt(row.z,3),true));
+  tr.append(td(Number.isFinite(row.pass_rate)?`${fmt(row.pass_rate*100,2)}%`:"—",true));
+  tr.append(td(Number.isFinite(row.king_pass_rate)?`${fmt(row.king_pass_rate*100,2)}%`:"—",true));
+  tr.append(td(Number.isFinite(row.delta)?`${row.delta>0?"+":""}${fmt(row.delta*100,2)}`:"—",true));
+  tr.append(td(fmt(row.n,0),true));
+  tr.append(td(row.started_at||row.prepared_at||"—"),td(row.finished_at||"—"));
+  const button=document.createElement("button");button.type="button";button.textContent="Details";button.dataset.evalIndex=String(index);
+  tr.append(td(button));body.append(tr);
+ }
+ $("live-evals-empty").classList.toggle("hidden",visible.length>0);
+ const index=liveEvals.rollouts_index_data;
+ if(index){
+  const seats=index.seats||[],kings=index.kings||[];
+  $("rollout-index-summary").textContent=`${seats.length} miner files · ${kings.length} king banks · ${index.generated_at||"timestamp unavailable"}`;
+  $("rollout-index-notice").textContent=liveEvals.rollouts_error
+   ?`Rollout index error: ${liveEvals.rollouts_error}. Public eval verdicts remain available.`
+   :"Miner batch files are private; published rollout files contain the sampled prompt, completion, gold answer and reward.";
+  const select=$("rollout-file"),previous=select.value;select.replaceChildren();
+  const addGroup=(label,kind,entries,idField)=>{const group=document.createElement("optgroup");group.label=label;
+   for(const entry of entries){const option=document.createElement("option");option.value=`${kind}|${entry[idField]}`;
+    option.textContent=`${entry.uid==null?entry.bank||entry.seat:`UID ${entry.uid}`} · ${entry.phase||"—"} · ${entry.status||"king"} · ${fmt(entry.rows,0)} rows`;group.append(option)}
+   if(group.children.length)select.append(group)};
+  addGroup("Miner LoRA rollouts","candidate",seats,"seat");
+  addGroup("King rollouts","king",kings,"bank");
+  if([...select.options].some(option=>option.value===previous))select.value=previous;
+  else if(select.options.length)select.selectedIndex=0;
+  updateRolloutLink();
+ }else{
+  $("rollout-index-summary").textContent="Rollout index unavailable";
+  $("rollout-index-notice").textContent=`Public eval feed is available. Rollout index error: ${liveEvals.rollouts_error||"not published"}`;
+  $("rollout-file").replaceChildren();
+  $("rollout-download").hidden=true;
+ }
+ const generated=new Date(liveEvals.generated_at||"");
+ $("live-evals-status").textContent=`Public eval feed · ${Number.isFinite(generated.getTime())?`generated ${generated.toLocaleString()}`:"generation time unavailable"} · refreshed by AFFiNE about every 2 minutes · miner batch files are never published.`;
+ $("live-state").textContent="public evals";
+ $("live-led").classList.remove("off");
+ $("live-state-evals").textContent="live evals";
+ $("live-led-evals").classList.remove("off");
+ $("updated").textContent=`Updated ${new Date(liveEvals.observed_at*1000).toLocaleTimeString()}`;
+}
+function updateRolloutLink(){
+ const select=$("rollout-file"),link=$("rollout-download"),index=liveEvals?.rollouts_index_data;
+ if(!index||!select.value){link.hidden=true;return}
+ const [kind,...parts]=select.value.split("|"),fileId=parts.join("|");
+ const collection=kind==="candidate"?index.seats:index.kings,idField=kind==="candidate"?"seat":"bank";
+ const entry=(collection||[]).find(row=>row[idField]===fileId);
+ link.hidden=!entry?.url;
+ if(entry?.url){link.href=entry.url;link.title=`${fmt(entry.rows,0)} rows · ${fmt(entry.bytes,0)} compressed bytes · SHA-256 ${entry.sha256}`}
+}
+async function loadLiveEvals(force=false){
+ $("refresh").disabled=true;$("refresh").textContent="Loading";
+ try{
+  const response=await fetch("/api/live-evals"+(force?"?refresh=1":""),{cache:"no-store"});
+  const payload=await response.json();if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);
+  liveEvals=payload;render();
+ }catch(error){
+  $("live-evals-status").textContent=`Public eval feed unavailable: ${error.message}`;
+  $("live-state-evals").textContent="unavailable";$("live-led-evals").classList.add("off");
+  render();
+ }finally{$("refresh").disabled=false;$("refresh").textContent="Refresh"}
+}
+function openLiveEvalDetail(index){
+ const row=liveEvalRows[index];if(!row)return;
+ $("eval-detail-title").textContent=`${row.phase||"Evaluation"} · UID ${row.uid??"—"} · ${row.status||row._state}`;
+ const content=$("eval-detail-content");content.replaceChildren();
+ const grid=document.createElement("div");grid.className="eval-detail-grid";
+ for(const [label,value] of [
+  ["Seat",row.seat],["Hotkey",row.hotkey],["Head",row.head_version_id],["Batch SHA-256",row.batch_sha256],
+  ["z",Number.isFinite(row.z)?fmt(row.z,5):"—"],["Candidate pass rate",Number.isFinite(row.pass_rate)?`${fmt(row.pass_rate*100,3)}%`:"—"],
+  ["King pass rate",Number.isFinite(row.king_pass_rate)?`${fmt(row.king_pass_rate*100,3)}%`:"—"],["Tasks scored",fmt(row.n,0)],
+  ["Standard error",fmt(row.se,6)],["Delta",Number.isFinite(row.delta)?`${row.delta>0?"+":""}${fmt(row.delta*100,3)} pp`:"—"],
+  ["Prepared",row.prepared_at],["Started",row.started_at],["Finished",row.finished_at],["GPU",row.gpu_name],
+ ]){
+  const cell=document.createElement("div"),labelNode=document.createElement("label"),valueNode=document.createElement("strong");
+  labelNode.textContent=label;valueNode.textContent=value==null?"—":String(value);cell.append(labelNode,valueNode);grid.append(cell);
+ }
+ content.append(grid);
+ const note=document.createElement("p");note.className="tiny";note.textContent=row.reason||row.stop_reason||"No public verdict explanation is available.";content.append(note);
+ const outcomes=outcomeText(row.candidate_outcomes);
+ if(outcomes){
+  const counts={P:0,F:0,C:0,E:0};
+  for(const code of outcomes)if(Object.hasOwn(counts,code))counts[code]++;
+  const heading=document.createElement("h3");heading.textContent=`Candidate per-task outcomes · ${outcomes.length} positions`;content.append(heading);
+  const summary=document.createElement("p");summary.className="tiny";summary.textContent=`P pass ${counts.P} · F fail ${counts.F} · C output-token cap ${counts.C} · E error / no gradable answer ${counts.E}. Position order follows the public eval draw.`;content.append(summary);
+  const pre=document.createElement("pre");pre.className="outcome-sequence";
+  pre.textContent=Array.from(outcomes).map((code,position)=>`${position+1}\t${code}`).join("\n");content.append(pre);
+ }else{
+  const empty=document.createElement("p");empty.className="notice";empty.textContent="Per-task verdicts are not published for this evaluation. Public rollout files, when indexed, are available below; early evaluations may have verdicts only.";content.append(empty);
+ }
+ const modal=$("eval-detail-modal");if(!modal.open)modal.showModal();
+}
+async function loadRolloutRows(offset=0){
+ if(rolloutLoading)return;
+ const value=$("rollout-file").value;
+ if(!value){$("rollout-status").textContent="No public rollout files are indexed.";return}
+ const [kind,...parts]=value.split("|"),fileId=parts.join("|");
+ rolloutLoading=true;rolloutOffset=offset;$("rollout-load").disabled=true;$("rollout-status").textContent="Fetching and verifying the indexed gzip JSONL…";
+ try{
+  const url=`/api/rollout-rows?kind=${encodeURIComponent(kind)}&file_id=${encodeURIComponent(fileId)}&offset=${offset}&limit=${rolloutPageSize}`;
+  const response=await fetch(url,{cache:"no-store"}),payload=await response.json();
+  if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);
+  const list=$("rollout-list");list.replaceChildren();
+  for(const row of payload.rows||[]){
+   const item=document.createElement("details");item.className="rollout-item";
+   const summary=document.createElement("summary");summary.textContent=`${row.task_id||`Task position ${row.task_pos??"—"}`} · ${row.role||"rollout"} · sample ${row.sample_index??"—"} · ${row.outcome||"—"} · reward ${row.reward??"—"}`;item.append(summary);
+   const metadata=document.createElement("div");metadata.className="rollout-meta";
+   for(const value of [`task position ${row.task_pos??"—"}`,`output ${row.output_tokens??"—"} tokens`,row.finish_reason||""]){if(value){const span=document.createElement("span");span.textContent=value;metadata.append(span)}}
+   item.append(metadata);
+   for(const [label,value] of [["Prompt",row.prompt],["Gold answer",row.gold_answer],["Extracted answer",row.extracted_answer],["Completion",row.completion]]){
+    if(value==null)continue;const heading=document.createElement("h4");heading.textContent=label;item.append(heading);
+    const pre=document.createElement("pre");pre.textContent=String(value);item.append(pre);
+   }
+   list.append(item);
+  }
+  const total=Number(payload.total)||0,shown=(payload.rows||[]).length;
+  $("rollout-status").textContent=`Verified ${kind==="candidate"?"miner":"king"} rollout file ${fileId} · ${fmt(total,0)} indexed rows · showing ${fmt(shown,0)}.`;
+  $("rollout-page-label").textContent=`${total?offset+1:0}–${Math.min(offset+shown,total)} of ${fmt(total,0)}`;
+  $("rollout-prev").disabled=offset===0;
+  $("rollout-next").disabled=offset+shown>=total||shown===0;
+ }catch(error){
+  $("rollout-list").replaceChildren();$("rollout-status").textContent=`Rollout preview unavailable: ${error.message}. Use the original gzip download if provided.`;
+  $("rollout-page-label").textContent="—";$("rollout-prev").disabled=true;$("rollout-next").disabled=true;
+ }finally{rolloutLoading=false;$("rollout-load").disabled=false}
+}
 function render(){
- if(!snapshot)return;
- $("s-registered").textContent=fmt(snapshot.stats.registered,0);$("s-coldkeys").textContent=fmt(snapshot.stats.coldkeys,0);
- $("s-round").textContent=snapshot.current_round?.round_id||"—";$("s-history").textContent=fmt(snapshot.stats.v2_rounds,0);
- $("s-phase").textContent=snapshot.phase||"—";
- const queue=snapshot.queue?.ready||[];
- $("queue-preview").textContent=queue.length?`V2 QUEUE · ${fmt(snapshot.queue.length,0)} pending · ${queue.slice(0,8).map(item=>`UID ${item.uid} ${short(item.hotkey)}`).join(" / ")}`:"V2 QUEUE · no queued entries";
- $("block-label").textContent=`FINNEY · ${snapshot.block?Number(snapshot.block).toLocaleString():"—"}`;
- $("updated").textContent=`Updated ${new Date(snapshot.updated_at*1000).toLocaleTimeString()}`;
- $("live-led").classList.toggle("off",!snapshot.sources?.metagraph?.ok);
- $("live-state").textContent=snapshot.sources?.metagraph?.ok?"live":"partial";
- $("neurons-panel").classList.toggle("hidden",tab!=="neurons");$("groups-panel").classList.toggle("hidden",tab!=="groups");$("rounds-panel").classList.toggle("hidden",tab!=="rounds");$("round-evals-panel").classList.toggle("hidden",tab!=="round-evals");$("slots-panel").classList.toggle("hidden",tab!=="slots");
+ const liveTab=tab==="live-evals";
+ $("live-evals-panel").classList.toggle("hidden",!liveTab);
+ $("groups-panel").classList.toggle("hidden",tab!=="groups");
+ document.querySelectorAll(".legacy-only").forEach(element=>element.classList.toggle("hidden",liveTab));
  document.querySelectorAll("[data-tab]").forEach(button=>{const selected=button.dataset.tab===tab;button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));if(selected)button.setAttribute("aria-current","page");else button.removeAttribute("aria-current")});
- renderNeurons();renderGroups();renderRounds();renderReconfirmations();renderSlots();renderSources();
- if(tab==="round-evals"&&!roundEvalIndex&&!roundEvalLoading)loadRoundEvalIndex();
-}
-function renderMiningStatus(status){
- const panel=$("mining-kit"),title=$("mining-title"),detail=$("mining-detail"),tag=$("mining-tag");
- panel.classList.remove("open","paused","blocked");
- if(!status){title.textContent="AFFiNE status unavailable";detail.textContent="Could not verify mining.json.";tag.textContent="UNKNOWN";return}
- if(status.blocked){panel.classList.add("blocked");title.textContent="Uploads and submissions blocked";detail.textContent="Validator status: discovery_binding_error. Wait for this status to clear before submitting.";tag.textContent="BLOCKED";return}
- if(status.accepting_submissions===true){panel.classList.add("open");title.textContent="Submissions are open";detail.textContent=`accept_submissions became true · first observed ${status.accepting_since?new Date(status.accepting_since*1000).toLocaleString():"unknown"}`;tag.textContent="OPEN";return}
- if(status.accepting_submissions===false){panel.classList.add("paused");title.textContent="Submissions are not being accepted";detail.textContent="AFFiNE explicitly reports submissions are closed.";tag.textContent="CLOSED";return}
- const round=status.round?.round_id||"no active round",phase=status.phase||"unknown phase";
- panel.classList.add("paused");title.textContent=`AFFiNE v2 · ${phase} · ${round}`;
- detail.textContent=`Schema ${status.schema||"unknown"} · ${status.round?.entries??0} current entries. Phase does not indicate whether uploads are open.`;
- tag.textContent="V2 STATUS";
-}
-async function loadMiningStatus(){
- try{const response=await fetch("/api/mining",{cache:"no-store"}),payload=await response.json();if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);renderMiningStatus(payload)}
- catch(error){renderMiningStatus(null);$("mining-detail").textContent=`Could not verify AFFiNE mining.json: ${error.message}`}
+ if(liveTab)renderLiveEvals();
+ if(tab==="groups"&&snapshot)renderGroups();
+ if(!snapshot&&!liveTab)load();
 }
 async function load(force=false){
  $("refresh").disabled=true;$("refresh").textContent="Loading";
  try{const response=await fetch("/api/data"+(force?"?refresh=1":""),{cache:"no-store"}),payload=await response.json();if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);snapshot=payload;render()}
- catch(error){$("live-state").textContent=error.message;$("live-led").classList.add("off")}
+ catch(error){$("analysis-message").textContent=`Owner group data unavailable: ${error.message}`;$("analysis-message").classList.add("error-text")}
  finally{$("refresh").disabled=false;$("refresh").textContent="Refresh"}
 }
 function renderAnalysis(state){
@@ -2679,7 +3262,7 @@ function renderAnalysis(state){
   const queue=state.data.queue_coverage||{},source=queue.full_list?"AFFiNE's full waiting queue":"the available partial queue preview";
   warning.textContent=`${state.data.heuristic} ${state.data.coverage} Checked ${state.data.coldkeys_checked} coldkeys; ${state.data.linked_groups} linked groups and ${state.data.single_coldkey_groups} single-coldkey groups; ${state.data.round_count} completed rounds. Turn counts/UIDs use ${source} (${queue.shown??0} of ${queue.total??"unknown"} waiting seats).`;
  }else if(state?.status==="error"){warning.classList.remove("hidden");warning.textContent=state.error||"Analysis failed; no partial grouping was returned."}
- renderGroups();renderRounds();
+ renderGroups();
  if(running)startAnalysisPolling();
  else if(analysisTimer){clearInterval(analysisTimer);analysisTimer=null}
 }
@@ -2699,25 +3282,31 @@ document.querySelectorAll("[data-tab]").forEach(button=>button.addEventListener(
 }));
 window.addEventListener("hashchange",()=>{
  const route=location.hash.slice(1);
- tab=routePages[route]||"neurons";
- if(snapshot)render();
+ tab=routePages[route]||"live-evals";
+ if(tab==="live-evals"){if(liveEvals)render();else loadLiveEvals()}
+ else if(snapshot)render();
+ else load();
 });
 $("search").addEventListener("input",event=>{searchText=event.target.value.trim().toLowerCase();render()});
-$("role").addEventListener("change",event=>{role=event.target.value;renderNeurons()});
-$("refresh").addEventListener("click",()=>load(true));$("analyze").addEventListener("click",startAnalysis);
-$("round-eval-select").addEventListener("change",event=>loadRoundEvalDetail(event.target.value));
-$("round-eval-category").addEventListener("change",event=>{roundEvalCategory=event.target.value;roundEvalPage=0;renderRoundEvalDetail()});
-$("round-eval-search").addEventListener("input",event=>{roundEvalSearch=event.target.value.trim();roundEvalPage=0;renderRoundEvalDetail()});
-$("round-eval-refresh").addEventListener("click",()=>loadRoundEvalIndex(true));
-$("round-eval-prev").addEventListener("click",()=>{roundEvalPage=Math.max(0,roundEvalPage-1);renderRoundEvalDetail()});
-$("round-eval-next").addEventListener("click",()=>{roundEvalPage++;renderRoundEvalDetail()});
+$("refresh").addEventListener("click",()=>tab==="live-evals"?loadLiveEvals(true):load(true));$("analyze").addEventListener("click",startAnalysis);
+$("eval-phase-filter").addEventListener("change",renderLiveEvals);
+$("eval-status-filter").addEventListener("change",renderLiveEvals);
+$("eval-search").addEventListener("input",renderLiveEvals);
+$("live-evals-body").addEventListener("click",event=>{
+ const button=event.target.closest("button[data-eval-index]");
+ if(button)openLiveEvalDetail(Number(button.dataset.evalIndex));
+});
+$("rollout-file").addEventListener("change",()=>{updateRolloutLink();$("rollout-list").replaceChildren();$("rollout-status").textContent="Choose Load rollout rows to fetch the selected file.";$("rollout-page-label").textContent="—";$("rollout-prev").disabled=true;$("rollout-next").disabled=true});
+$("rollout-load").addEventListener("click",()=>loadRolloutRows(0));
+$("rollout-prev").addEventListener("click",()=>loadRolloutRows(Math.max(0,rolloutOffset-rolloutPageSize)));
+$("rollout-next").addEventListener("click",()=>loadRolloutRows(rolloutOffset+rolloutPageSize));
 $("groups-body").addEventListener("click",event=>{
  const scoreButton=event.target.closest("button[data-score-group-index]");
  if(scoreButton){openScoreHistory(Number(scoreButton.dataset.scoreGroupIndex));return}
  const uidButton=event.target.closest("button[data-group-index]");
  if(uidButton)openTurnUids(Number(uidButton.dataset.groupIndex));
 });
-load();setInterval(()=>load(false),30000);loadMiningStatus();setInterval(loadMiningStatus,10000);
+loadLiveEvals();setInterval(()=>loadLiveEvals(false),120000);
 </script>
 </body></html>"""
 
@@ -2748,6 +3337,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
             try:
                 force = urllib.parse.parse_qs(request.query).get("refresh") == ["1"]
                 self.send_json(get_snapshot(force=force))
+            except Exception as error:
+                self.send_json({"error": f"{type(error).__name__}: {error}"}, 502)
+            return
+        if request.path == "/api/live-evals":
+            try:
+                force = urllib.parse.parse_qs(request.query).get("refresh") == ["1"]
+                self.send_json(get_live_evals(force=force))
+            except Exception as error:
+                self.send_json({"error": f"{type(error).__name__}: {error}"}, 502)
+            return
+        if request.path == "/api/rollout-rows":
+            try:
+                query = urllib.parse.parse_qs(request.query)
+                kind = query.get("kind", ["candidate"])[0]
+                file_id = query.get("file_id", [""])[0]
+                if not file_id:
+                    raise ValueError("A rollout file_id is required.")
+                offset_text = query.get("offset", ["0"])[0]
+                limit_text = query.get("limit", ["25"])[0]
+                if not offset_text.isdecimal() or not limit_text.isdecimal():
+                    raise ValueError("Rollout offset and limit must be non-negative integers.")
+                bundle = get_live_evals()
+                index = bundle.get("rollouts_index_data")
+                if not isinstance(index, dict):
+                    raise ValueError(
+                        str(bundle.get("rollouts_error") or "Rollout index is unavailable.")
+                    )
+                entry = _rollout_index_entry(index, kind, file_id)
+                self.send_json(
+                    _rollout_page(
+                        entry,
+                        file_id,
+                        int(offset_text),
+                        int(limit_text),
+                    )
+                )
+            except KeyError as error:
+                self.send_json({"error": str(error)}, 404)
             except Exception as error:
                 self.send_json({"error": f"{type(error).__name__}: {error}"}, 502)
             return

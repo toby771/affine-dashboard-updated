@@ -40,12 +40,11 @@ class RoundEvalProjectionTests(unittest.TestCase):
             }
         )
 
-    def test_round_evals_has_a_top_level_dashboard_tab(self):
-        self.assertIn('data-tab="round-evals"', PAGE)
-        self.assertIn('<section id="round-evals-panel" class="section hidden">', PAGE)
-        rounds_end = PAGE.index("</section>", PAGE.index('<section id="rounds-panel"'))
-        evals_start = PAGE.index('<section id="round-evals-panel"')
-        self.assertGreater(evals_start, rounds_end)
+    def test_round_evals_are_not_a_dashboard_page(self):
+        self.assertIn('data-tab="live-evals"', PAGE)
+        self.assertIn('data-tab="groups"', PAGE)
+        self.assertNotIn('data-tab="round-evals"', PAGE)
+        self.assertNotIn('id="round-evals-panel"', PAGE)
 
     def test_excludes_anchor_tasks_and_counts_categories_and_sources(self):
         record = {
